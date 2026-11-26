@@ -13,10 +13,11 @@ st.set_page_config(
 )
 
 CATALOG_PATH = Path(__file__).parent / "maf_catalog_kz.json"
-AVAILABLE_MODELS = [
+FALLBACK_MODELS = [
     "gemini-3.8-flash",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    "gemini-3.1-pro-preview",
+    "gemini-2.0-flash",
 ]
 
 
@@ -73,17 +74,53 @@ def get_api_key() -> str | None:
     return os.environ.get("GEMINI_API_KEY")
 
 
-def generate_with_fallback(
+@st.cache_data(ttl=600, show_spinner=False)
+def get_available_models(api_key: str) -> list[str]:
+    if not api_key:
+        return FALLBACK_MODELS
+
+    found: list[str] = []
+    try:
+        client = genai.Client(api_key=api_key)
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            short_name = name.removeprefix("models/")
+            if not short_name.startswith("gemini"):
+                continue
+            if any(bad in short_name for bad in ("embedding", "imagen", "veo", "aqa")):
+                continue
+            supported = getattr(m, "supported_actions", None) or getattr(
+                m, "supported_generation_methods", None
+            )
+            if supported and "generateContent" not in supported:
+                continue
+            if short_name not in found:
+                found.append(short_name)
+    except Exception:
+        return FALLBACK_MODELS
+
+    if not found:
+        return FALLBACK_MODELS
+
+    # Ставим 3.8-flash и flash-модели выше, если они есть в списке
+    prioritized = [m for m in found if "3.8" in m or "flash" in m]
+    others = [m for m in found if m not in prioritized]
+    return prioritized + others
+
+
+def generate_across_models(
     client: genai.Client,
-    primary_model: str,
+    model_options: list[str],
+    selected_model: str,
     image: Image.Image,
     prompt_text: str,
 ):
-    candidates = [primary_model] + [
-        m for m in AVAILABLE_MODELS if m != primary_model
+    ordered_models = [selected_model] + [
+        m for m in model_options if m != selected_model
     ]
     last_error = None
-    for model_id in candidates:
+
+    for model_id in ordered_models:
         try:
             resp = client.models.generate_content(
                 model=model_id,
@@ -93,14 +130,22 @@ def generate_with_fallback(
                     temperature=0.4,
                 ),
             )
-            return resp, model_id
+            text = getattr(resp, "text", None)
+            if text:
+                return text, model_id
+            last_error = RuntimeError("Модель вернула пустой ответ.")
         except Exception as err:
             last_error = err
-            err_str = str(err)
-            if "503" in err_str or "404" in err_str or "UNAVAILABLE" in err_str or "NOT_FOUND" in err_str:
+            err_msg = str(err)
+            # Если модель не найдена (404) или сервер перегружен (503/429) — пробуем следующую из списка
+            if any(
+                code in err_msg
+                for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
+            ):
                 continue
             raise
-    raise last_error
+
+    raise last_error if last_error else RuntimeError("Не удалось получить ответ от Gemini.")
 
 
 def main():
@@ -120,13 +165,14 @@ def main():
                 help="Ключ можно получить в Google AI Studio",
             )
             if manual_key:
-                api_key = manual_key
+                api_key = manual_key.strip()
         else:
             st.success("API-ключ подключён")
 
+        model_options = get_available_models(api_key or "")
         model_name = st.selectbox(
             "Модель Gemini",
-            AVAILABLE_MODELS,
+            model_options,
             index=0,
         )
 
@@ -216,13 +262,13 @@ def main():
                         user_wishes=user_wishes,
                         catalog=catalog,
                     )
-                    response, used_model = generate_with_fallback(
+                    result_text, used_model = generate_across_models(
                         client=client,
-                        primary_model=model_name,
+                        model_options=model_options,
+                        selected_model=model_name,
                         image=image,
                         prompt_text=prompt_text,
                     )
-                    result_text = response.text or "Пустой ответ от модели."
                     st.caption(f"Сформировано моделью: `{used_model}`")
                     st.markdown("### Результат анализа и концепция")
                     st.markdown(result_text)
