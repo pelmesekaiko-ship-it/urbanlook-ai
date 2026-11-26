@@ -193,4 +193,16 @@ def main():
                     st.markdown("### Результат анализа и концепция")
                     st.markdown(result_text)
 
-                    st.download_
+                    st.download_button(
+                        label="Скачать концепцию (.txt)",
+                        data=result_text,
+                        file_name="urbanlook_concept.txt",
+                        mime="text/plain",
+                        use_container_width=True,
+                    )
+                except Exception as e:
+                    st.error(f"Ошибка при обращении к ИИ: {e}")
+
+
+if __name__ == "__main__":
+    main()
