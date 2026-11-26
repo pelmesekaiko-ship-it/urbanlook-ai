@@ -89,11 +89,11 @@ def main():
         else:
             st.success("API-ключ подключён")
 
-      model_name = st.selectbox(
-    "Модель Gemini",
-    ["gemini-3.8-flash", "gemini-2.5-pro"],
-    index=0,
-)
+        model_name = st.selectbox(
+            "Модель Gemini",
+            ["gemini-3.8-flash", "gemini-2.5-pro"],
+            index=0,
+        )
 
     catalog = load_catalog()
 
