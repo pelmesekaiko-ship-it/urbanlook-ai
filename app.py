@@ -13,6 +13,11 @@ st.set_page_config(
 )
 
 CATALOG_PATH = Path(__file__).parent / "maf_catalog_kz.json"
+AVAILABLE_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-3.1-pro-preview",
+]
 
 
 @st.cache_data
@@ -68,6 +73,36 @@ def get_api_key() -> str | None:
     return os.environ.get("GEMINI_API_KEY")
 
 
+def generate_with_fallback(
+    client: genai.Client,
+    primary_model: str,
+    image: Image.Image,
+    prompt_text: str,
+):
+    candidates = [primary_model] + [
+        m for m in AVAILABLE_MODELS if m != primary_model
+    ]
+    last_error = None
+    for model_id in candidates:
+        try:
+            resp = client.models.generate_content(
+                model=model_id,
+                contents=[image, prompt_text],
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.4,
+                ),
+            )
+            return resp, model_id
+        except Exception as err:
+            last_error = err
+            err_str = str(err)
+            if "503" in err_str or "404" in err_str or "UNAVAILABLE" in err_str or "NOT_FOUND" in err_str:
+                continue
+            raise
+    raise last_error
+
+
 def main():
     st.title("🏙️ UrbanLook AI")
     st.caption(
@@ -91,7 +126,7 @@ def main():
 
         model_name = st.selectbox(
             "Модель Gemini",
-            ["gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-2.5-flash"],
+            AVAILABLE_MODELS,
             index=0,
         )
 
@@ -181,15 +216,14 @@ def main():
                         user_wishes=user_wishes,
                         catalog=catalog,
                     )
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=[image, prompt_text],
-                        config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
-                            temperature=0.4,
-                        ),
+                    response, used_model = generate_with_fallback(
+                        client=client,
+                        primary_model=model_name,
+                        image=image,
+                        prompt_text=prompt_text,
                     )
                     result_text = response.text or "Пустой ответ от модели."
+                    st.caption(f"Сформировано моделью: `{used_model}`")
                     st.markdown("### Результат анализа и концепция")
                     st.markdown(result_text)
 
