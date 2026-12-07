@@ -15,28 +15,11 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_OPTIONS: dict[str, list[str]] = {
-    "gemini-3.8-flash": [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-4-hydrogen",
-    ],
-    "gemini-3.5-flash-lite": [
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
-        "gemini-4-hydrogen",
-    ],
-    "gemini-3.1-pro-preview": [
-        "gemini-3.1-pro-preview",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-    ],
-}
+TEXT_MODEL = "gemini-3.5-flash-lite"
 
 IMAGE_MODELS = [
     "gemini-2.5-flash-image",
     "gemini-3.1-flash-image",
-    "gemini-nano-banana-2.1",
 ]
 
 DEFAULT_CATALOG = [
@@ -51,7 +34,7 @@ DEFAULT_CATALOG = [
 
 
 def load_maf_catalog() -> list[dict]:
-    catalog_path = Path(__file__).parent / "maf_catalog_kz.json"
+    catalog_path = Path(__file__).resolve().parent / "maf_catalog_kz.json"
     if catalog_path.exists():
         try:
             with open(catalog_path, "r", encoding="utf-8") as f:
@@ -124,45 +107,36 @@ def build_user_prompt(
 
 
 def run_text_analysis(
-    selected_option: str,
     image: Image.Image,
     system_prompt: str,
     user_prompt: str,
-) -> tuple[str, str, str | None]:
+) -> tuple[str, str]:
     client = get_client()
-    candidates = MODEL_OPTIONS.get(
-        selected_option,
-        ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
-    )
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         temperature=0.4,
     )
     last_err: Exception | None = None
-    fallback_reason: str | None = None
 
-    for idx, model_name in enumerate(candidates):
-        for attempt in range(2):
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=[image, user_prompt],
-                    config=config,
-                )
-                text_out = getattr(resp, "text", None)
-                if text_out and text_out.strip():
-                    if idx > 0 and last_err is not None:
-                        fallback_reason = str(last_err)[:180]
-                    return text_out.strip(), model_name, fallback_reason
-            except Exception as e:
-                last_err = e
-                msg = str(e).lower()
-                if any(k in msg for k in ("503", "429", "unavailable", "resource_exhausted", "overloaded")) and attempt == 0:
-                    time.sleep(1.5)
-                    continue
-                break
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(
+                model=TEXT_MODEL,
+                contents=[image, user_prompt],
+                config=config,
+            )
+            text_out = getattr(resp, "text", None)
+            if text_out and text_out.strip():
+                return text_out.strip(), TEXT_MODEL
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            if any(k in msg for k in ("503", "429", "unavailable", "resource_exhausted", "overloaded")) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
 
-    raise RuntimeError(f"Ошибка при обращении к Gemini ({selected_option}): {last_err}")
+    raise RuntimeError(f"Ошибка при обращении к {TEXT_MODEL}: {last_err}")
 
 
 def extract_after_prompt(analysis_text: str, fallback_context: str) -> str:
@@ -208,9 +182,13 @@ def generate_after_image(original_image: Image.Image, prompt_en: str) -> tuple[I
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
                         return Image.open(BytesIO(inline.data)), None
-            last_error = f"{img_model}: модель не вернула блок изображения"
+            last_error = f"{img_model}: изображение не возвращено"
         except Exception as e:
-            last_error = f"{img_model}: {str(e)[:200]}"
+            err_str = str(e)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                last_error = "429_QUOTA"
+            else:
+                last_error = f"{img_model}: {err_str[:160]}"
             continue
 
     return None, last_error
@@ -223,11 +201,7 @@ with st.sidebar:
     else:
         st.error("API-ключ не найден в Secrets")
 
-    selected_model = st.selectbox(
-        "Модель Gemini",
-        options=list(MODEL_OPTIONS.keys()),
-        index=0,
-    )
+    st.text_input("Модель Gemini", value=TEXT_MODEL, disabled=True)
 
 st.title("UrbanLook AI — Концепция благоустройства по фото")
 st.caption("МАФ — малые архитектурные формы (скамьи, урны, фонари, детские комплексы, покрытия и озеленение).")
@@ -279,21 +253,16 @@ if run_btn:
 
         try:
             with st.spinner("Анализируем фото и формируем концепцию..."):
-                result_text, used_model, fallback_note = run_text_analysis(
-                    selected_model, input_image, sys_prompt, usr_prompt
-                )
+                result_text, used_model = run_text_analysis(input_image, sys_prompt, usr_prompt)
 
             st.divider()
-            st.caption(f"Выбрано: `{selected_model}` • Использовано: `{used_model}`")
-            if fallback_note:
-                st.caption(f"Резервное переключение сработало из-за: `{fallback_note}`")
-
+            st.caption(f"Модель: `{used_model}`")
             st.markdown(result_text)
 
             after_prompt = extract_after_prompt(result_text, context_str)
 
             st.subheader("Визуализация: До / После")
-            with st.spinner("Генерируем изображение «После»..."):
+            with st.spinner("Проверяем генерацию изображения «После»..."):
                 after_img, img_err = generate_after_image(input_image, after_prompt)
 
             c1, c2 = st.columns(2)
@@ -303,9 +272,10 @@ if run_btn:
                 if after_img is not None:
                     st.image(after_img, caption="После благоустройства (сгенерировано ИИ)", use_container_width=True)
                 else:
-                    st.warning("ИИ-генератор не вернул картинку «После» — проверьте доступ/квоту к моделям изображений в API:")
-                    if img_err:
-                        st.caption(f"Причина: `{img_err}`")
+                    if img_err == "429_QUOTA":
+                        st.info("Лимит квоты API на генерацию картинок сейчас исчерпан. Используйте готовый промпт ниже:")
+                    else:
+                        st.info("Прямая генерация картинки сейчас недоступна — используйте готовый промпт ниже:")
                     st.code(after_prompt, language="text")
 
             st.download_button(
@@ -317,3 +287,4 @@ if run_btn:
             )
         except Exception as err:
             st.error(f"Произошла ошибка: {err}")
+            
