@@ -273,10 +273,21 @@ if run_btn:
                     st.image(after_img, caption="После благоустройства (сгенерировано ИИ)", use_container_width=True)
                 else:
                     if img_err == "429_QUOTA":
-                        st.info("Лимит квоты API на генерацию картинок сейчас исчерпан. Используйте готовый промпт ниже:")
+                        st.info("Лимит квоты API на генерацию картинок сейчас исчерпан. Скопируйте промпт ниже или загрузите готовый рендер «После»:")
                     else:
-                        st.info("Прямая генерация картинки сейчас недоступна — используйте готовый промпт ниже:")
-                    st.code(after_prompt, language="text")
+                        st.info("Прямая генерация картинки сейчас недоступна — используйте промпт ниже или загрузите готовый рендер «После»:")
+                    st.text_area("Промпт для генерации «После»", value=after_prompt, height=130)
+                    demo_after = st.file_uploader(
+                        "Загрузить готовое фото «После» (если квота исчерпана)",
+                        type=["jpg", "jpeg", "png", "webp"],
+                        key="demo_after_uploader",
+                    )
+                    if demo_after is not None:
+                        st.image(
+                            Image.open(demo_after).convert("RGB"),
+                            caption="После благоустройства (концепция)",
+                            use_container_width=True,
+                        )
 
             st.download_button(
                 label="Скачать концепцию (.txt)",
@@ -287,4 +298,3 @@ if run_btn:
             )
         except Exception as err:
             st.error(f"Произошла ошибка: {err}")
-            
