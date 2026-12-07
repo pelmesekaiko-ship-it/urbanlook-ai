@@ -15,15 +15,28 @@ st.set_page_config(
     layout="wide",
 )
 
-# Только 2 версии Gemini в селекторе + запасные имена при сбоях/перегрузке
+# Актуальные модели Gemini в селекторе + резервные цепочки при сбоях/лимитах
 MODEL_OPTIONS: dict[str, list[str]] = {
-    "gemini-2.5-flash": ["gemini-2.5-flash", "gemini-2.0-flash"],
-    "gemini-2.5-pro": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+    "gemini-3.8-flash": [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+    ],
+    "gemini-3.5-flash-lite": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+    ],
+    "gemini-3.1-pro-preview": [
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ],
 }
 
 IMAGE_MODELS = [
-    "imagen-3.0-generate-002",
-    "gemini-2.5-flash-image",
+    "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-image",
 ]
 
 DEFAULT_CATALOG = [
@@ -110,7 +123,10 @@ def run_text_analysis(
     user_prompt: str,
 ) -> tuple[str, str]:
     client = get_client()
-    candidates = MODEL_OPTIONS.get(selected_option, ["gemini-2.5-flash", "gemini-2.0-flash"])
+    candidates = MODEL_OPTIONS.get(
+        selected_option,
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
+    )
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         temperature=0.4,
@@ -160,36 +176,26 @@ def generate_after_image(prompt_en: str) -> Image.Image | None:
     client = get_client()
     for img_model in IMAGE_MODELS:
         try:
-            if "imagen" in img_model:
-                result = client.models.generate_images(
-                    model=img_model,
-                    prompt=prompt_en,
-                    config=types.GenerateImagesConfig(
-                        number_of_images=1,
-                        output_mime_type="image/jpeg",
-                        aspect_ratio="16:9",
-                    ),
-                )
-                if result.generated_images:
-                    img_bytes = result.generated_images[0].image.image_bytes
-                    return Image.open(BytesIO(img_bytes))
-            else:
-                resp = client.models.generate_content(
-                    model=img_model,
-                    contents=prompt_en,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                    ),
-                )
-                for part in resp.candidates[0].content.parts:
-                    if getattr(part, "inline_data", None) and part.inline_data.data:
-                        return Image.open(BytesIO(part.inline_data.data))
+            resp = client.models.generate_content(
+                model=img_model,
+                contents=prompt_en,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                ),
+            )
+            candidates = getattr(resp, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        return Image.open(BytesIO(inline.data))
         except Exception:
             continue
     return None
 
 
-# Боковая панель: 2 версии Gemini
 with st.sidebar:
     st.header("Настройки ИИ")
     try:
