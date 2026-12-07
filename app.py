@@ -1,288 +1,289 @@
 import json
-import os
+import re
+import time
+from io import BytesIO
 from pathlib import Path
+
+import streamlit as st
 from google import genai
 from google.genai import types
 from PIL import Image
-import streamlit as st
 
 st.set_page_config(
-    page_title="UrbanLook AI",
+    page_title="UrbanLook AI — Благоустройство по фото",
     page_icon="🏙️",
     layout="wide",
 )
 
-CATALOG_PATH = Path(__file__).parent / "maf_catalog_kz.json"
-FALLBACK_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+# Только 2 версии Gemini в селекторе + запасные имена при сбоях/перегрузке
+MODEL_OPTIONS: dict[str, list[str]] = {
+    "gemini-2.5-flash": ["gemini-2.5-flash", "gemini-2.0-flash"],
+    "gemini-2.5-pro": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+}
+
+IMAGE_MODELS = [
+    "imagen-3.0-generate-002",
+    "gemini-2.5-flash-image",
+]
+
+DEFAULT_CATALOG = [
+    {"code": "SUR-01", "name": "Тротуарная плитка", "unit": "м²", "price_kzt": 8500, "desc": "Мощение пешеходных дорожек и площадок"},
+    {"code": "SUR-02", "name": "Резиновое покрытие", "unit": "м²", "price_kzt": 11000, "desc": "Безопасное покрытие для детских и спортзон"},
+    {"code": "MAF-01", "name": "Парковая скамья", "unit": "шт", "price_kzt": 85000, "desc": "Скамья для зоны отдыха"},
+    {"code": "MAF-02", "name": "Уличная урна", "unit": "шт", "price_kzt": 32000, "desc": "Урна вдоль дорожек и зон отдыха"},
+    {"code": "MAF-03", "name": "Уличный фонарь LED", "unit": "шт", "price_kzt": 145000, "desc": "Освещение проходов и двора"},
+    {"code": "MAF-04", "name": "Детский игровой комплекс", "unit": "шт", "price_kzt": 1250000, "desc": "Игровой элемент для детей"},
+    {"code": "PLT-02", "name": "Кустарники (спирея/кизильник)", "unit": "шт", "price_kzt": 4500, "desc": "Морозостойкое озеленение и живая изгородь для РК"},
 ]
 
 
-@st.cache_data
-def load_catalog() -> dict:
-    with open(CATALOG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_maf_catalog() -> list[dict]:
+    catalog_path = Path(__file__).parent / "maf_catalog_kz.json"
+    if catalog_path.exists():
+        try:
+            with open(catalog_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list) and data:
+                return data
+            if isinstance(data, dict):
+                for key in ("items", "elements", "catalog", "maf"):
+                    if isinstance(data.get(key), list) and data[key]:
+                        return data[key]
+        except Exception:
+            pass
+    return DEFAULT_CATALOG
 
 
-SYSTEM_PROMPT = """Ты — опытный архитектор-урбанист и специалист по благоустройству территорий в Казахстане.
-Твоя задача — проанализировать фотографию текущего состояния двора, улицы или общественного пространства и предложить реалистичную концепцию благоустройства.
+def get_client() -> genai.Client:
+    api_key = (
+        st.secrets.get("GEMINI_API_KEY")
+        or st.secrets.get("GOOGLE_API_KEY")
+        or ""
+    )
+    if not api_key:
+        raise RuntimeError("Не найден API-ключ GEMINI_API_KEY в Secrets приложения.")
+    return genai.Client(api_key=api_key)
 
-Правила работы:
-1. Опирайся на видимые детали фотографии (покрытие, озеленение, парковку, освещение, проходы, соседние здания).
-2. Учитывай выбранный тип объекта, климатическую зону Казахстана, уровень бюджета и пожелания пользователя.
-3. Используй только переданный список элементов из базы знаний МАФ, покрытий и озеленения.
-4. Пиши чётко, структурированно и по делу на русском языке."""
+
+def build_system_prompt() -> str:
+    return (
+        "Ты — опытный архитектор-урбанист и специалист по благоустройству территорий в Казахстане. "
+        "Твоя задача — проанализировать фотографию текущего состояния двора, улицы или общественного "
+        "пространства и предложить реалистичную концепцию благоустройства.\n"
+        "Правила работы:\n"
+        "1. Опирайся на видимые детали фотографии (покрытие, озеленение, парковку, освещение, проходы, соседние здания).\n"
+        "2. Учитывай выбранный тип объекта, климатическую зону Казахстана, уровень бюджета и пожелания пользователя.\n"
+        "3. Используй только переданный список элементов из базы знаний МАФ, покрытий и озеленения.\n"
+        "4. Рядом с кодами МАФ кратко поясняй понятными словами, что это за элемент (например: скамьи, урны, фонари, детские комплексы).\n"
+        "5. Пиши чётко, структурированно и по делу на русском языке."
+    )
 
 
 def build_user_prompt(
     object_type: str,
     climate_zone: str,
     budget_level: str,
-    user_wishes: str,
-    catalog: dict,
+    wishes: str,
+    catalog: list[dict],
 ) -> str:
-    wishes_clean = (
-        user_wishes.strip()
-        if user_wishes.strip()
-        else "Улучшить комфорт, озеленение и безопасность"
+    catalog_str = json.dumps(catalog, ensure_ascii=False, indent=2)
+    wishes_clean = wishes.strip() or "Сделать аккуратное и безопасное благоустройство с сохранением геометрии зданий."
+    return (
+        f"Параметры объекта:\n"
+        f"- Тип объекта: {object_type}\n"
+        f"- Климатическая зона / регион: {climate_zone}\n"
+        f"- Уровень бюджета: {budget_level}\n"
+        f"- Пожелания пользователя: {wishes_clean}\n\n"
+        f"База знаний МАФ, покрытий и растений (в тенге):\n{catalog_str}\n\n"
+        "Сформируй ответ ровно по 4 разделам:\n"
+        "1. АУДИТ ТЕКУЩЕГО СОСТОЯНИЯ\n"
+        "2. КОНЦЕПЦИЯ БЛАГОУСТРОЙСТВА И ЗОНИРОВАНИЕ\n"
+        "3. РЕКОМЕНДУЕМЫЙ ПЕРЕЧЕНЬ ЭЛЕМЕНТОВ И СМЕТА (в тенге, с таблицей и ориентировочной общей суммой)\n"
+        "4. ПРОМПТ ДЛЯ ВИЗУАЛИЗАЦИИ «ПОСЛЕ» (детальный промпт на английском языке в кавычках с сохранением исходной геометрии зданий и окружения с фото)"
     )
-    catalog_text = json.dumps(catalog, ensure_ascii=False, indent=2)
-    return f"""Проанализируй загруженное фото объекта благоустройства.
-
-Параметры проекта:
-- Тип объекта: {object_type}
-- Климатическая зона / регион: {climate_zone}
-- Уровень бюджета: {budget_level}
-- Пожелания пользователя: {wishes_clean}
-
-База знаний (МАФ, покрытия, растения с ориентировочными ценами в тенге):
-{catalog_text}
-
-Сформируй ответ строго по следующим разделам:
-1. АУДИТ ТЕКУЩЕГО СОСТОЯНИЯ (3–4 конкретные проблемы на фото: покрытие, озеленение, освещение, парковка, безопасность/доступность).
-2. КОНЦЕПЦИЯ БЛАГОУСТРОЙСТВА И ЗОНИРОВАНИЕ (как изменить пространство, какие зоны выделить, как учесть климат и бюджет).
-3. РЕКОМЕНДУЕМЫЙ ПЕРЕЧЕНЬ ЭЛЕМЕНТОВ И ОРИЕНТИРОВОЧНАЯ СМЕТА (выбери 5–7 подходящих позиций из базы знаний, укажи количество, цену за единицу и примерную сумму в тенге, а также итоговую сумму).
-4. ПРОМПТ ДЛЯ ВИЗУАЛИЗАЦИИ «ПОСЛЕ» (описание обновлённого пространства на английском языке с сохранением геометрии зданий и дорог с исходного фото)."""
 
 
-def get_api_key() -> str | None:
-    if "GEMINI_API_KEY" in st.secrets:
-        return st.secrets["GEMINI_API_KEY"]
-    return os.environ.get("GEMINI_API_KEY")
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def get_available_models(api_key: str) -> list[str]:
-    if not api_key:
-        return FALLBACK_MODELS
-
-    found: list[str] = []
-    try:
-        client = genai.Client(api_key=api_key)
-        for m in client.models.list():
-            name = getattr(m, "name", "") or ""
-            short_name = name.removeprefix("models/")
-            if not short_name.startswith("gemini"):
-                continue
-            if any(bad in short_name for bad in ("embedding", "imagen", "veo", "aqa")):
-                continue
-            supported = getattr(m, "supported_actions", None) or getattr(
-                m, "supported_generation_methods", None
-            )
-            if supported and "generateContent" not in supported:
-                continue
-            if short_name not in found:
-                found.append(short_name)
-    except Exception:
-        return FALLBACK_MODELS
-
-    if not found:
-        return FALLBACK_MODELS
-
-    # Ставим 3.8-flash и flash-модели выше, если они есть в списке
-    prioritized = [m for m in found if "3.8" in m or "flash" in m]
-    others = [m for m in found if m not in prioritized]
-    return prioritized + others
-
-
-def generate_across_models(
-    client: genai.Client,
-    model_options: list[str],
-    selected_model: str,
+def run_text_analysis(
+    selected_option: str,
     image: Image.Image,
-    prompt_text: str,
-):
-    ordered_models = [selected_model] + [
-        m for m in model_options if m != selected_model
-    ]
-    last_error = None
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[str, str]:
+    client = get_client()
+    candidates = MODEL_OPTIONS.get(selected_option, ["gemini-2.5-flash", "gemini-2.0-flash"])
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        temperature=0.4,
+    )
+    last_err: Exception | None = None
 
-    for model_id in ordered_models:
-        try:
-            resp = client.models.generate_content(
-                model=model_id,
-                contents=[image, prompt_text],
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.4,
-                ),
-            )
-            text = getattr(resp, "text", None)
-            if text:
-                return text, model_id
-            last_error = RuntimeError("Модель вернула пустой ответ.")
-        except Exception as err:
-            last_error = err
-            err_msg = str(err)
-            # Если модель не найдена (404) или сервер перегружен (503/429) — пробуем следующую из списка
-            if any(
-                code in err_msg
-                for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
-            ):
-                continue
-            raise
+    for model_name in candidates:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=[image, user_prompt],
+                    config=config,
+                )
+                if resp.text and resp.text.strip():
+                    return resp.text.strip(), model_name
+            except Exception as e:
+                last_err = e
+                msg = str(e).lower()
+                if any(k in msg for k in ("503", "429", "unavailable", "resource_exhausted", "overloaded")) and attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break
 
-    raise last_error if last_error else RuntimeError("Не удалось получить ответ от Gemini.")
+    raise RuntimeError(f"Ошибка при обращении к Gemini ({selected_option}): {last_err}")
 
 
-def main():
-    st.title("🏙️ UrbanLook AI")
-    st.caption(
-        "Генератор концепций благоустройства дворов и улиц по фото — "
-        "аудит проблемных зон, зонирование и подбор МАФ под климат и бюджет"
+def extract_after_prompt(analysis_text: str, fallback_context: str) -> str:
+    match = re.search(r"4\.\s*ПРОМПТ[\s\S]*?[\"“](.+?)[\"”]", analysis_text, re.IGNORECASE)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+
+    match_block = re.search(r"4\.\s*ПРОМПТ[\s\S]*?\n([\s\S]+)", analysis_text, re.IGNORECASE)
+    if match_block:
+        cleaned = match_block.group(1).strip().strip('"“”')
+        if len(cleaned) > 25:
+            return cleaned[:1200]
+
+    return (
+        f"Photorealistic architectural visualization of a renovated courtyard in Kazakhstan "
+        f"({fallback_context}). Clean paving paths, neat green shrubs and trees, benches, "
+        f"trash bins, LED lighting, keeping the existing buildings and geometry from the original photo."
     )
 
-    api_key = get_api_key()
-    with st.sidebar:
-        st.header("Настройки ИИ")
-        if not api_key:
-            manual_key = st.text_input(
-                "Введите Gemini API Key",
-                type="password",
-                help="Ключ можно получить в Google AI Studio",
-            )
-            if manual_key:
-                api_key = manual_key.strip()
-        else:
-            st.success("API-ключ подключён")
 
-        model_options = get_available_models(api_key or "")
-        model_name = st.selectbox(
-            "Модель Gemini",
-            model_options,
-            index=0,
-        )
-
-    catalog = load_catalog()
-
-    col_left, col_right = st.columns([1, 1.2], gap="large")
-
-    with col_left:
-        st.subheader("1. Исходные данные")
-        uploaded_file = st.file_uploader(
-            "Загрузите фото двора или улицы",
-            type=["jpg", "jpeg", "png", "webp"],
-        )
-
-        object_type = st.selectbox(
-            "Тип объекта",
-            [
-                "Двор многоэтажного дома",
-                "Пешеходная улица / бульвар",
-                "Сквер / зона отдыха",
-                "Придомовая территория / ОСИ",
-            ],
-        )
-
-        climate_zone = st.selectbox(
-            "Климатическая зона / регион",
-            [
-                "Алматы и юг РК (мягкая зима, жаркое лето)",
-                "Астана и север РК (морозная зима, сильный ветер)",
-                "Запад / центр РК (засушливый климат)",
-            ],
-        )
-
-        budget_level = st.selectbox(
-            "Уровень бюджета",
-            [
-                "Эконом (базовое обновление)",
-                "Стандарт (оптимальный баланс)",
-                "Комфорт (расширенное благоустройство)",
-            ],
-        )
-
-        user_wishes = st.text_area(
-            "Пожелания к проекту",
-            placeholder="Например: добавить детскую площадку, теневую зону со скамейками, освещение и разделить парковку",
-            height=90,
-        )
-
-        run_btn = st.button(
-            "Проанализировать фото и создать концепцию",
-            type="primary",
-            use_container_width=True,
-        )
-
-    with col_right:
-        st.subheader("2. Фото и концепция благоустройства")
-        if uploaded_file is not None:
-            image = Image.open(uploaded_file)
-            st.image(
-                image,
-                caption="Исходное фото объекта («До»)",
-                use_container_width=True,
-            )
-        else:
-            image = None
-            st.info(
-                "Загрузите фотографию двора или улицы слева, чтобы начать работу."
-            )
-
-        if run_btn:
-            if not api_key:
-                st.error(
-                    "Укажите GEMINI_API_KEY в боковой панели или в настройках окружения."
+def generate_after_image(prompt_en: str) -> Image.Image | None:
+    client = get_client()
+    for img_model in IMAGE_MODELS:
+        try:
+            if "imagen" in img_model:
+                result = client.models.generate_images(
+                    model=img_model,
+                    prompt=prompt_en,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        output_mime_type="image/jpeg",
+                        aspect_ratio="16:9",
+                    ),
                 )
-                return
-            if image is None:
-                st.warning("Сначала загрузите фотографию объекта.")
-                return
-
-            with st.spinner("ИИ анализирует фото и формирует концепцию..."):
-                try:
-                    client = genai.Client(api_key=api_key)
-                    prompt_text = build_user_prompt(
-                        object_type=object_type,
-                        climate_zone=climate_zone,
-                        budget_level=budget_level,
-                        user_wishes=user_wishes,
-                        catalog=catalog,
-                    )
-                    result_text, used_model = generate_across_models(
-                        client=client,
-                        model_options=model_options,
-                        selected_model=model_name,
-                        image=image,
-                        prompt_text=prompt_text,
-                    )
-                    st.caption(f"Сформировано моделью: `{used_model}`")
-                    st.markdown("### Результат анализа и концепция")
-                    st.markdown(result_text)
-
-                    st.download_button(
-                        label="Скачать концепцию (.txt)",
-                        data=result_text,
-                        file_name="urbanlook_concept.txt",
-                        mime="text/plain",
-                        use_container_width=True,
-                    )
-                except Exception as e:
-                    st.error(f"Ошибка при обращении к ИИ: {e}")
+                if result.generated_images:
+                    img_bytes = result.generated_images[0].image.image_bytes
+                    return Image.open(BytesIO(img_bytes))
+            else:
+                resp = client.models.generate_content(
+                    model=img_model,
+                    contents=prompt_en,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                    ),
+                )
+                for part in resp.candidates[0].content.parts:
+                    if getattr(part, "inline_data", None) and part.inline_data.data:
+                        return Image.open(BytesIO(part.inline_data.data))
+        except Exception:
+            continue
+    return None
 
 
-if __name__ == "__main__":
-    main()
+# Боковая панель: 2 версии Gemini
+with st.sidebar:
+    st.header("Настройки ИИ")
+    try:
+        _ = get_client()
+        st.success("API-ключ подключён")
+    except Exception as err:
+        st.error(str(err))
+
+    selected_model = st.selectbox(
+        "Модель Gemini",
+        options=list(MODEL_OPTIONS.keys()),
+        index=0,
+    )
+
+st.title("UrbanLook AI — Концепция благоустройства по фото")
+st.caption("МАФ — малые архитектурные формы (скамьи, урны, фонари, детские комплексы, покрытия и озеленение).")
+
+catalog = load_maf_catalog()
+
+col_left, col_right = st.columns([1, 1])
+
+with col_left:
+    uploaded_file = st.file_uploader("Загрузите фото двора или улицы", type=["jpg", "jpeg", "png", "webp"])
+    object_type = st.selectbox(
+        "Тип объекта",
+        ["Двор многоэтажного дома", "Пешеходная улица / бульвар", "Сквер / общественное пространство"],
+    )
+    climate_zone = st.selectbox(
+        "Климатическая зона / регион",
+        [
+            "Алматы и юг РК (мягкая зима, жаркое лето)",
+            "Астана и север/центр РК (холодная зима, ветра)",
+            "Запад и восток РК",
+        ],
+    )
+    budget_level = st.selectbox(
+        "Уровень бюджета",
+        ["Эконом (базовое обновление)", "Стандарт (оптимальный баланс)", "Комфорт (расширенное благоустройство)"],
+    )
+    wishes = st.text_area(
+        "Пожелания к проекту",
+        value="Убери грязь и лужи, сделай аккуратные дорожки, освещение, скамейки, озеленение и нормальную зону для отдыха и машин, сохранив дома на фото.",
+        height=100,
+    )
+    run_btn = st.button("Проанализировать фото и создать концепцию", type="primary", use_container_width=True)
+
+with col_right:
+    if uploaded_file is not None:
+        input_image = Image.open(uploaded_file).convert("RGB")
+        st.image(input_image, caption="Исходное фото объекта («До»)", use_container_width=True)
+    else:
+        input_image = None
+        st.info("Загрузите фото двора или улицы слева, чтобы начать анализ.")
+
+if run_btn:
+    if input_image is None:
+        st.warning("Сначала загрузите фотографию двора или улицы.")
+    else:
+        sys_prompt = build_system_prompt()
+        usr_prompt = build_user_prompt(object_type, climate_zone, budget_level, wishes, catalog)
+        context_str = f"{object_type}, {climate_zone}, {budget_level}"
+
+        try:
+            with st.spinner("Анализируем фото и формируем концепцию..."):
+                result_text, used_model = run_text_analysis(
+                    selected_model, input_image, sys_prompt, usr_prompt
+                )
+
+            st.divider()
+            st.caption(f"Выбрано: `{selected_model}` • Использовано: `{used_model}`")
+            st.markdown(result_text)
+
+            after_prompt = extract_after_prompt(result_text, context_str)
+
+            st.subheader("Визуализация: До / После")
+            with st.spinner("Генерируем изображение «После»..."):
+                after_img = generate_after_image(after_prompt)
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.image(input_image, caption="До благоустройства", use_container_width=True)
+            with c2:
+                if after_img is not None:
+                    st.image(after_img, caption="После благоустройства (концепция ИИ)", use_container_width=True)
+                else:
+                    st.info("Прямая генерация картинки сейчас недоступна по квоте API — используйте готовый промпт ниже:")
+                    st.code(after_prompt, language="text")
+
+            st.download_button(
+                label="Скачать концепцию (.txt)",
+                data=f"{result_text}\n\n---\nPrompt для генерации 'После':\n{after_prompt}\n",
+                file_name="urbanlook_concept.txt",
+                mime="text/plain",
+                type="primary",
+            )
+        except Exception as err:
+            st.error(f"Произошла ошибка: {err}")
