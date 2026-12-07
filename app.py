@@ -279,5 +279,41 @@ if run_btn:
 
         try:
             with st.spinner("Анализируем фото и формируем концепцию..."):
-                result_text, used_model, fallback_note = run
-                
+                result_text, used_model, fallback_note = run_text_analysis(
+                    selected_model, input_image, sys_prompt, usr_prompt
+                )
+
+            st.divider()
+            st.caption(f"Выбрано: `{selected_model}` • Использовано: `{used_model}`")
+            if fallback_note:
+                st.caption(f"Резервное переключение сработало из-за: `{fallback_note}`")
+
+            st.markdown(result_text)
+
+            after_prompt = extract_after_prompt(result_text, context_str)
+
+            st.subheader("Визуализация: До / После")
+            with st.spinner("Генерируем изображение «После»..."):
+                after_img, img_err = generate_after_image(input_image, after_prompt)
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.image(input_image, caption="До благоустройства", use_container_width=True)
+            with c2:
+                if after_img is not None:
+                    st.image(after_img, caption="После благоустройства (сгенерировано ИИ)", use_container_width=True)
+                else:
+                    st.warning("ИИ-генератор не вернул картинку «После» — проверьте доступ/квоту к моделям изображений в API:")
+                    if img_err:
+                        st.caption(f"Причина: `{img_err}`")
+                    st.code(after_prompt, language="text")
+
+            st.download_button(
+                label="Скачать концепцию (.txt)",
+                data=f"{result_text}\n\n---\nPrompt для генерации 'После':\n{after_prompt}\n",
+                file_name="urbanlook_concept.txt",
+                mime="text/plain",
+                type="primary",
+            )
+        except Exception as err:
+            st.error(f"Произошла ошибка: {err}")
