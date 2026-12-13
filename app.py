@@ -1,6 +1,8 @@
 import json
 import re
 import time
+import urllib.parse
+import urllib.request
 from io import BytesIO
 from pathlib import Path
 
@@ -19,7 +21,7 @@ TEXT_MODEL = "gemini-3.5-flash-lite"
 
 IMAGE_MODELS = [
     "gemini-2.5-flash-image",
-    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-image-preview",
 ]
 
 DEFAULT_CATALOG = [
@@ -148,7 +150,7 @@ def extract_after_prompt(analysis_text: str, fallback_context: str) -> str:
     if match_block:
         cleaned = match_block.group(1).strip().strip('"“”')
         if len(cleaned) > 25:
-            return cleaned[:1200]
+            return cleaned[:1000]
 
     return (
         f"Photorealistic architectural visualization of a renovated courtyard in Kazakhstan "
@@ -157,14 +159,29 @@ def extract_after_prompt(analysis_text: str, fallback_context: str) -> str:
     )
 
 
-def generate_after_image(original_image: Image.Image, prompt_en: str) -> tuple[Image.Image | None, str | None]:
+def generate_fallback_pollinations(prompt_en: str) -> bytes | None:
+    short_prompt = prompt_en[:550]
+    encoded = urllib.parse.quote(short_prompt)
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=640&nologo=true&seed=42"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = resp.read()
+            if data and len(data) > 2000:
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def generate_after_image(original_image: Image.Image, prompt_en: str) -> tuple[bytes | None, str]:
     client = get_client()
     edit_instruction = (
         f"Edit this courtyard/street photo to show the renovated result ('After'). "
         f"Keep the main building geometry and layout where possible, and apply this concept: {prompt_en}"
     )
-    last_error: str | None = None
 
+    # 1. Пробуем модели Gemini Image (редактирование по фото)
     for img_model in IMAGE_MODELS:
         try:
             resp = client.models.generate_content(
@@ -181,17 +198,16 @@ def generate_after_image(original_image: Image.Image, prompt_en: str) -> tuple[I
                 for part in parts:
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
-                        return Image.open(BytesIO(inline.data)), None
-            last_error = f"{img_model}: изображение не возвращено"
-        except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                last_error = "429_QUOTA"
-            else:
-                last_error = f"{img_model}: {err_str[:160]}"
+                        return inline.data, f"Gemini ({img_model})"
+        except Exception:
             continue
 
-    return None, last_error
+    # 2. Резервный генератор (работает без квот Google)
+    fallback_bytes = generate_fallback_pollinations(prompt_en)
+    if fallback_bytes:
+        return fallback_bytes, "Резервный генератор эскизов"
+
+    return None, "Не удалось сгенерировать"
 
 
 with st.sidebar:
@@ -255,46 +271,49 @@ if run_btn:
             with st.spinner("Анализируем фото и формируем концепцию..."):
                 result_text, used_model = run_text_analysis(input_image, sys_prompt, usr_prompt)
 
-            st.divider()
-            st.caption(f"Модель: `{used_model}`")
-            st.markdown(result_text)
-
             after_prompt = extract_after_prompt(result_text, context_str)
 
-            st.subheader("Визуализация: До / После")
-            with st.spinner("Проверяем генерацию изображения «После»..."):
-                after_img, img_err = generate_after_image(input_image, after_prompt)
+            with st.spinner("Генерируем визуальный эскиз «После»..."):
+                after_img_bytes, img_source = generate_after_image(input_image, after_prompt)
 
-            c1, c2 = st.columns(2)
-            with c1:
-                st.image(input_image, caption="До благоустройства", use_container_width=True)
-            with c2:
-                if after_img is not None:
-                    st.image(after_img, caption="После благоустройства (сгенерировано ИИ)", use_container_width=True)
-                else:
-                    if img_err == "429_QUOTA":
-                        st.info("Лимит квоты API на генерацию картинок сейчас исчерпан. Скопируйте промпт ниже или загрузите готовый рендер «После»:")
-                    else:
-                        st.info("Прямая генерация картинки сейчас недоступна — используйте промпт ниже или загрузите готовый рендер «После»:")
-                    st.text_area("Промпт для генерации «После»", value=after_prompt, height=130)
-                    demo_after = st.file_uploader(
-                        "Загрузить готовое фото «После» (если квота исчерпана)",
-                        type=["jpg", "jpeg", "png", "webp"],
-                        key="demo_after_uploader",
-                    )
-                    if demo_after is not None:
-                        st.image(
-                            Image.open(demo_after).convert("RGB"),
-                            caption="После благоустройства (концепция)",
-                            use_container_width=True,
-                        )
-
-            st.download_button(
-                label="Скачать концепцию (.txt)",
-                data=f"{result_text}\n\n---\nPrompt для генерации 'После':\n{after_prompt}\n",
-                file_name="urbanlook_concept.txt",
-                mime="text/plain",
-                type="primary",
-            )
+            st.session_state["urbanlook_result"] = {
+                "result_text": result_text,
+                "used_model": used_model,
+                "after_prompt": after_prompt,
+                "after_img_bytes": after_img_bytes,
+                "img_source": img_source,
+            }
         except Exception as err:
             st.error(f"Произошла ошибка: {err}")
+
+if "urbanlook_result" in st.session_state and input_image is not None:
+    res = st.session_state["urbanlook_result"]
+
+    st.divider()
+    st.caption(f"Анализ: `{res['used_model']}` | Визуализация: `{res['img_source']}`")
+    st.markdown(res["result_text"])
+
+    st.subheader("Визуализация: До / После")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.image(input_image, caption="До благоустройства", use_container_width=True)
+    with c2:
+        if res["after_img_bytes"] is not None:
+            st.image(res["after_img_bytes"], caption="После благоустройства (концепт-эскиз)", use_container_width=True)
+            st.download_button(
+                label="Скачать картинку «После» (.png)",
+                data=res["after_img_bytes"],
+                file_name="urbanlook_after.png",
+                mime="image/png",
+            )
+        else:
+            st.info("Не удалось автоматически загрузить эскиз. Используйте промпт ниже или загрузите свой рендер:")
+            st.text_area("Промпт для генерации «После»", value=res["after_prompt"], height=130)
+
+    st.download_button(
+        label="Скачать концепцию (.txt)",
+        data=f"{res['result_text']}\n\n---\nPrompt для генерации 'После':\n{res['after_prompt']}\n",
+        file_name="urbanlook_concept.txt",
+        mime="text/plain",
+        type="primary",
+    )
