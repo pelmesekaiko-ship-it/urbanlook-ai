@@ -18,9 +18,8 @@ st.set_page_config(
 )
 
 TEXT_MODELS = [
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-2.5-flash-lite",
 ]
 
 DEFAULT_CATALOG = [
@@ -163,7 +162,6 @@ def extract_after_prompt(analysis_text: str) -> str:
 
 
 def upload_temp_image(img: Image.Image) -> str | None:
-    """Загружает фото на временный хостинг, чтобы передать его в image-to-image модель."""
     buf = BytesIO()
     img_resized = img.copy()
     img_resized.thumbnail((1024, 1024))
@@ -298,12 +296,15 @@ if run_btn:
         except Exception as err:
             st.error(f"Произошла ошибка: {err}")
 
-if "urbanlook_result" in st.session_state and input_image is not None:
-    res = st.session_state["urbanlook_result"]
+res = st.session_state.get("urbanlook_result")
+if isinstance(res, dict) and "result_text" in res and input_image is not None:
     display_text = res["result_text"].replace("<PROMPT>", "").replace("</PROMPT>", "")
+    primary_url = res.get("primary_url") or build_image_urls(res.get("after_prompt", ""), None)[0]
+    backup_url = res.get("backup_url") or primary_url
+    has_ref = bool(res.get("has_ref", False))
 
     st.divider()
-    st.caption(f"Анализ выполнен моделью: `{res['used_model']}`")
+    st.caption(f"Анализ выполнен моделью: `{res.get('used_model', TEXT_MODELS[0])}`")
     st.markdown(display_text)
 
     st.subheader("Визуализация: До / После")
@@ -313,18 +314,18 @@ if "urbanlook_result" in st.session_state and input_image is not None:
     with c2:
         caption_text = (
             "После благоустройства (редактирование по фото)"
-            if res["has_ref"]
+            if has_ref
             else "После благоустройства (концепт-эскиз)"
         )
-        st.image(res["primary_url"], caption=caption_text, use_container_width=True)
+        st.image(primary_url, caption=caption_text, use_container_width=True)
         st.markdown(
-            f"[Открыть эскиз в полном размере]({res['primary_url']}) · "
-            f"[Альтернативный вариант рендера]({res['backup_url']})"
+            f"[Открыть эскиз в полном размере]({primary_url}) · "
+            f"[Альтернативный вариант рендера]({backup_url})"
         )
 
     st.download_button(
         label="Скачать концепцию (.txt)",
-        data=f"{display_text}\n\n---\nPrompt для генерации 'После':\n{res['after_prompt']}\n",
+        data=f"{display_text}\n\n---\nPrompt для генерации 'После':\n{res.get('after_prompt', '')}\n",
         file_name="urbanlook_concept.txt",
         mime="text/plain",
         type="primary",
