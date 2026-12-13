@@ -1,9 +1,5 @@
 import json
-import re
 import time
-import urllib.parse
-import urllib.request
-from io import BytesIO
 from pathlib import Path
 
 import streamlit as st
@@ -70,14 +66,15 @@ def get_client() -> genai.Client:
 
 def build_system_prompt() -> str:
     return (
-        "Ты — ведущий архитектор-урбанист и специалист по благоустройству территорий в Казахстане (Алматы/Астана). "
+        "Ты — ведущий архитектор-урбанист и специалист по благоустройству территорий в Казахстане. "
         "Твоя задача — провести глубокий, подробный и профессиональный анализ фотографии двора, улицы или общественного "
         "пространства и предложить реалистичную концепцию благоустройства.\n"
         "Правила работы:\n"
         "1. Подробно опиши всё, что видишь на фото: тип застройки, состояние покрытия/грунта, мусор, лужи, стихийную парковку, существующие деревья, освещение и транзиты.\n"
         "2. Учитывай выбранный тип объекта, климатическую зону Казахстана, уровень бюджета и пожелания пользователя.\n"
         "3. Используй только переданный список элементов из базы знаний МАФ, покрытий и озеленения.\n"
-        "4. Пиши развёрнуто, аргументированно и структурно на русском языке (давай полноценное архитектурное обоснование по каждому пункту, не сокращай)."
+        "4. Рядом с кодами МАФ кратко поясняй понятными словами, что это за элемент.\n"
+        "5. Пиши развёрнуто, аргументированно и структурно на русском языке."
     )
 
 
@@ -97,7 +94,7 @@ def build_user_prompt(
         f"- Уровень бюджета: {budget_level}\n"
         f"- Пожелания пользователя: {wishes_clean}\n\n"
         f"База знаний МАФ, покрытий и растений (в тенге):\n{catalog_str}\n\n"
-        "Сформируй развёрнутый, детальный ответ ровно по 4 разделам:\n\n"
+        "Сформируй развёрнутый и подробный ответ ровно по 4 разделам:\n\n"
         "### 1. АУДИТ ТЕКУЩЕГО СОСТОЯНИЯ\n"
         "Подробно разбери 4–5 конкретных проблем участка по фото (покрытие и водоотвод, санитарное состояние, хаотичная парковка, дефицит освещения и зон отдыха, состояние озеленения). По каждому пункту напиши 2–3 предложения.\n\n"
         "### 2. КОНЦЕПЦИЯ БЛАГОУСТРОЙСТВА И ЗОНИРОВАНИЕ\n"
@@ -105,8 +102,7 @@ def build_user_prompt(
         "### 3. РЕКОМЕНДУЕМЫЙ ПЕРЕЧЕНЬ ЭЛЕМЕНТОВ И СМЕТА\n"
         "Сделай Markdown-таблицу с колонками: Элемент и код МАФ | Пояснение | Кол-во | Цена за ед. (тг) | Сумма (тг). После таблицы обязательно выведи строку с **ИТОГОВОЙ ОРИЕНТИРОВОЧНОЙ СУММОЙ** в тенге.\n\n"
         "### 4. ПРОМПТ ДЛЯ ВИЗУАЛИЗАЦИИ «ПОСЛЕ»\n"
-        "Напиши инструкцию редактирования на английском языке внутри тегов <PROMPT>...</PROMPT> для модели image-to-image. "
-        "Укажи, что нужно строго сохранить исходное здание, его этажность, фасад, балконы, окна, ракурс камеры и крупные деревья, а грязную землю и мусор на переднем плане заменить на чистую тротуарную плитку, зелёный газон, кустарники, скамейки, урны и современные LED-фонари."
+        "Напиши детальный промпт на английском языке в кавычках с сохранением исходной геометрии зданий и окружения с фото."
     )
 
 
@@ -143,80 +139,6 @@ def run_text_analysis(
                 break
 
     raise RuntimeError(f"Ошибка при обращении к моделям Gemini: {last_err}")
-
-
-def extract_after_prompt(analysis_text: str) -> str:
-    tag_match = re.search(r"<PROMPT>([\s\S]*?)</PROMPT>", analysis_text, re.IGNORECASE)
-    if tag_match and tag_match.group(1).strip():
-        return tag_match.group(1).strip().strip('"“”')
-
-    match = re.search(r"4\.\s*ПРОМПТ[\s\S]*?[\"“](.+?)[\"”]", analysis_text, re.IGNORECASE)
-    if match and match.group(1).strip():
-        return match.group(1).strip()
-
-    return (
-        "Keep the exact existing apartment building, balconies, windows, camera angle, and large trees. "
-        "Replace the muddy dirty ground and trash in the foreground with clean grey paving stone walkways, "
-        "neat green grass lawn, trimmed shrubs, modern wooden benches, trash bins, and LED street lamps, photorealistic."
-    )
-
-
-def upload_temp_image(img: Image.Image) -> str | None:
-    buf = BytesIO()
-    img_resized = img.copy()
-    img_resized.thumbnail((1024, 1024))
-    img_resized.save(buf, format="JPEG", quality=85)
-    img_bytes = buf.getvalue()
-
-    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="reqtype"\r\n\r\n'
-        f"fileupload\r\n"
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="time"\r\n\r\n'
-        f"1h\r\n"
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="fileToUpload"; filename="yard.jpg"\r\n'
-        f"Content-Type: image/jpeg\r\n\r\n"
-    ).encode("utf-8") + img_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-
-    try:
-        req = urllib.request.Request(
-            "https://litterbox.catbox.moe/resources/internals/api.php",
-            data=body,
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "Mozilla/5.0",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            url = resp.read().decode("utf-8").strip()
-            if url.startswith("http"):
-                return url
-    except Exception:
-        pass
-    return None
-
-
-def build_image_urls(prompt_en: str, ref_image_url: str | None) -> tuple[str, str]:
-    clean_prompt = re.sub(r"[^a-zA-Z0-9,\.\-\s]", "", prompt_en)[:500]
-    encoded_prompt = urllib.parse.quote(clean_prompt)
-
-    fallback_flux = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1024&height=640&nologo=true&model=flux"
-
-    if ref_image_url:
-        encoded_ref = urllib.parse.quote(ref_image_url, safe="")
-        edit_instruction = urllib.parse.quote(
-            f"Keep the exact existing building, windows, balconies and trees from the image, transform only the ground into a clean renovated courtyard: {clean_prompt[:300]}"
-        )
-        kontext_url = (
-            f"https://image.pollinations.ai/prompt/{edit_instruction}"
-            f"?model=kontext&image={encoded_ref}&width=1024&height=640&nologo=true"
-        )
-        return kontext_url, fallback_flux
-
-    return fallback_flux, fallback_flux
 
 
 with st.sidebar:
@@ -276,56 +198,25 @@ if run_btn:
         usr_prompt = build_user_prompt(object_type, climate_zone, budget_level, wishes, catalog)
 
         try:
-            with st.spinner("Анализируем фото и формируем подробную концепцию..."):
+            with st.spinner("Анализируем фото и формируем концепцию..."):
                 result_text, used_model = run_text_analysis(input_image, sys_prompt, usr_prompt)
 
-            after_prompt = extract_after_prompt(result_text)
-
-            with st.spinner("Подготавливаем рендер «После» по вашему фото..."):
-                ref_url = upload_temp_image(input_image)
-                primary_url, backup_url = build_image_urls(after_prompt, ref_url)
-
-            st.session_state["urbanlook_result"] = {
+            st.session_state["urbanlook_text_result"] = {
                 "result_text": result_text,
                 "used_model": used_model,
-                "after_prompt": after_prompt,
-                "primary_url": primary_url,
-                "backup_url": backup_url,
-                "has_ref": bool(ref_url),
             }
         except Exception as err:
             st.error(f"Произошла ошибка: {err}")
 
-res = st.session_state.get("urbanlook_result")
+res = st.session_state.get("urbanlook_text_result")
 if isinstance(res, dict) and "result_text" in res and input_image is not None:
-    display_text = res["result_text"].replace("<PROMPT>", "").replace("</PROMPT>", "")
-    primary_url = res.get("primary_url") or build_image_urls(res.get("after_prompt", ""), None)[0]
-    backup_url = res.get("backup_url") or primary_url
-    has_ref = bool(res.get("has_ref", False))
-
     st.divider()
-    st.caption(f"Анализ выполнен моделью: `{res.get('used_model', TEXT_MODELS[0])}`")
-    st.markdown(display_text)
-
-    st.subheader("Визуализация: До / После")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.image(input_image, caption="До благоустройства", use_container_width=True)
-    with c2:
-        caption_text = (
-            "После благоустройства (редактирование по фото)"
-            if has_ref
-            else "После благоустройства (концепт-эскиз)"
-        )
-        st.image(primary_url, caption=caption_text, use_container_width=True)
-        st.markdown(
-            f"[Открыть эскиз в полном размере]({primary_url}) · "
-            f"[Альтернативный вариант рендера]({backup_url})"
-        )
+    st.caption(f"Модель: `{res['used_model']}`")
+    st.markdown(res["result_text"])
 
     st.download_button(
         label="Скачать концепцию (.txt)",
-        data=f"{display_text}\n\n---\nPrompt для генерации 'После':\n{res.get('after_prompt', '')}\n",
+        data=res["result_text"] + "\n",
         file_name="urbanlook_concept.txt",
         mime="text/plain",
         type="primary",
